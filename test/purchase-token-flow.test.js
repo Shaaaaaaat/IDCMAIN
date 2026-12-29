@@ -135,6 +135,76 @@ test("paid purchase with empty tgid calls RPC and sends success in order", async
   assert.match(ctx.replies.at(-1).text, /Оплата подтверждена/);
 });
 
+test("only an explicit IDC decision replaces DS instructions, after admin follow-up", async () => {
+  for (const decision of [true, false, undefined, "true"]) {
+    const { calls, deps } = createDeps({
+      purchaseOverride: { format: "ds", course_name: "ds_eur_classic", tag: "short1" },
+      matchResult: { ok: true, data: { ok: true, ...(decision === undefined ? {} : { idc_app_flow: decision }) } },
+    });
+    const ctx = createCtx({ order: calls.order });
+    const result = await handlePurchaseTokenFlow({ ctx, token: String(ctx.from.id), ...deps });
+    assert.equal(result.ok, true);
+    assert.equal(calls.admin, 1);
+    assert.deepEqual(calls.order.slice(0, 4), ["lookup", "match", "admin", "reply"]);
+    if (decision === true) {
+      assert.equal(ctx.replies.length, 1);
+      assert.equal(ctx.replies[0].text, `Привет, Анна! Оплата прошла успешно ✅
+
+Telegram привязан. Добро пожаловать в I Do Calisthenics!
+
+📲 Как начать:
+
+1. Скачай приложение I Do Calisthenics по кнопке ниже.
+2. Введи email, указанный при оплате, и нажми «Отправить ссылку».
+3. Открой письмо на этом же телефоне и перейди по ссылке для входа.
+
+Твои тренировки будут в разделе «Мои тренировки». Там можно смотреть видео с техникой, отмечать результаты и отправлять тренеру видео выполнения.
+
+Если тебе назначат новый стартовый тест, мы пришлём об этом отдельное письмо.
+
+До встречи на тренировках! 💪`);
+      assert.deepEqual(ctx.replies[0].options.reply_markup.buttons, [
+        { text: "Скачать для iOS", url: "https://apps.apple.com/us/app/i-do-calisthenics/id6810217450" },
+        { row: true },
+        { text: "Скачать для Android", url: "https://play.google.com/store/apps/details?id=com.idocalisthenics.app" },
+      ]);
+    } else {
+      assert.equal(ctx.replies.length, 2);
+      assert.match(ctx.replies[0].text, /\[TrueCoach\] Invitation/);
+      assert.match(ctx.replies[1].text, /Краткая инструкция/);
+      assert.equal(ctx.replies[1].options.reply_markup.buttons.length, 2);
+    }
+  }
+});
+
+test("IDC welcome without a name starts with Привет! for all five courses", async () => {
+  for (const [course, fi] of [
+    ["light", null], ["classic", ""], ["pullups", "   "], ["crossfit", undefined], ["handstand", null],
+  ]) {
+    const { deps } = createDeps({
+      purchaseOverride: { format: "ds", course_name: `ds_rub_${course}`, tag: "short12", fi },
+      matchResult: { ok: true, data: { ok: true, idc_app_flow: true } },
+    });
+    const ctx = createCtx();
+    await handlePurchaseTokenFlow({ ctx, token: "token-1", ...deps });
+    assert.equal(ctx.replies.length, 1);
+    assert.match(ctx.replies[0].text, /^Привет! Оплата прошла успешно ✅\n/);
+    assert.match(ctx.replies[0].text, /Если тебе назначат новый стартовый тест/);
+    assert.doesNotMatch(ctx.replies[0].text, /TrueCoach|друг/);
+  }
+});
+
+test("gym instructions do not use the online course flow", async () => {
+  const { calls, deps } = createDeps({
+    purchaseOverride: { format: "gym", studio_slug: "spb_hkc" },
+    matchResult: { ok: true, data: { ok: true, idc_app_flow: true } },
+  });
+  const ctx = createCtx();
+  await handlePurchaseTokenFlow({ ctx, token: String(ctx.from.id), ...deps });
+  assert.equal(calls.admin, 1);
+  assert.match(ctx.replies[0].text, /Hells Kitchen/);
+});
+
 test("missing purchase keeps not found message and does not call RPC", async () => {
   const ctx = createCtx();
   const { calls, deps } = createDeps({
