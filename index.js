@@ -25,6 +25,7 @@ const {
   getYooKassaConfig,
 } = require("./lib/payments/yookassa");
 const { resolveTelegramPaymentProvider } = require("./lib/payments/provider");
+const { ameriaCourse, canStartAmeriaPayment, initAmeriaPayment, checkAmeriaPayment } = require("./lib/payments/ameria");
 const {
   getClientInfoByTgId,
   updateClientFuturePlan,
@@ -383,231 +384,73 @@ async function generatePaymentLinkFirst(studio, email, meta = {}) {
 }
 
 // --- Ameriabank VPOS (EUR/USD) ---
-// Required env: AMERIA_VPOS_BASE, AMERIA_CLIENT_ID, AMERIA_USERNAME, AMERIA_PASSWORD, APP_BASE_URL
-const AMERIA_CURRENCY = { EUR: "978", USD: "840" };
-const AMERIA_BACKURL_BASE = "https://idocalisthenics.com";
-function makeOrderIdFromToken(tokenHex) {
-  const h = crypto.createHash("sha256").update(tokenHex, "hex").digest();
-  const u32 = h.readUInt32BE(0);
-  return (u32 % 2000000000) + 1;
-}
-function normalizeLocale(locale) {
-  return String(locale || "").toLowerCase().startsWith("en") ? "en" : "ru";
-}
-function toAscii(text, maxLen = 255) {
-  return String(text || "")
-    .replace(/[^\x20-\x7E]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLen);
-}
-async function getBuyRecordByPaymentId(paymentId) {
-  const baseId = process.env.AIRTABLE_BASE_ID;
-  const buyId = process.env.AIRTABLE_BUY_ID;
-  const apiKey = process.env.AIRTABLE_API_KEY;
-  const listRes = await axios.get(
-    `https://api.airtable.com/v0/${baseId}/${buyId}?filterByFormula=${encodeURIComponent(`{id_payment}="${String(paymentId).replace(/"/g, '""')}"`)}`,
-    { headers: { Authorization: `Bearer ${apiKey}` }, timeout: 20000 }
-  );
-  const recs = listRes.data.records || [];
-  return recs.length > 0 ? recs[0] : null;
-}
-async function patchBuyRecord(recordId, fields) {
-  const baseId = process.env.AIRTABLE_BASE_ID;
-  const buyId = process.env.AIRTABLE_BUY_ID;
-  const apiKey = process.env.AIRTABLE_API_KEY;
-  await axios.patch(
-    `https://api.airtable.com/v0/${baseId}/${buyId}/${recordId}`,
-    { fields },
-    { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }, timeout: 20000 }
-  );
-}
-async function initAmeriaPayment({ tgId, amount, currency, email, fullName, tariffId, tariffLabel, lessons, tag, courseName, locale }) {
-  const base = (process.env.AMERIA_VPOS_BASE || "").replace(/\/$/, "");
-  if (!base) throw new Error("AMERIA_VPOS_BASE обязателен");
-  if (!process.env.AMERIA_CLIENT_ID || !process.env.AMERIA_USERNAME || !process.env.AMERIA_PASSWORD) {
-    throw new Error("AMERIA credentials are missing");
+async function redirectAmeriaToSite(ctx, session) {
+  if (ctx.callbackQuery?.data === "foreign_card" && session?.step === "awaiting_card_type") {
+    session.step = "completed";
+    await session.save();
+  } else {
+    await leaveAmeriaChoice(session);
   }
-  const numAmount = Number(amount);
-  if (!Number.isFinite(numAmount) || numAmount <= 0) throw new Error("Некорректная сумма платежа");
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || ""))) throw new Error("Некорректный email");
-  if (!AMERIA_CURRENCY[currency]) throw new Error("Некорректная валюта Ameria");
+  return ctx.reply(
+    "Для выбора тарифа и оплаты зарубежной картой перейдите, пожалуйста, на сайт — в боте эта функция появится чуть позже.\n\nhttps://www.idocalisthenics.com/ru#pricing-top"
+  );
+}
 
-  const orderSeed = crypto.randomBytes(16).toString("hex");
-  const orderId = makeOrderIdFromToken(orderSeed);
-  const currCode = AMERIA_CURRENCY[currency];
-  const loc = normalizeLocale(locale);
-  const opaque = JSON.stringify({
-    tgUserId: tgId != null ? Number(tgId) : null,
-    tariffId: String(tariffId || ""),
-    locale: loc,
-    currency,
-    courseName: String(courseName || ""),
-  }).slice(0, 500);
-  const description = toAscii(tariffLabel || `${numAmount} ${currency}`, 120);
-  const body = {
-    ClientID: process.env.AMERIA_CLIENT_ID,
-    Username: process.env.AMERIA_USERNAME,
-    Password: process.env.AMERIA_PASSWORD,
-    Amount: numAmount,
-    OrderID: orderId,
-    Description: description,
-    Currency: currCode,
-    BackURL: `${AMERIA_BACKURL_BASE}/pay/ameria/return?locale=${loc}`,
-    Opaque: opaque,
-    Timeout: 1200,
-  };
-  const { data } = await axios.post(`${base}/api/VPOS/InitPayment`, body, {
-    headers: { "Content-Type": "application/json" },
-    timeout: 20000,
-  });
-  if (Number(data.ResponseCode) !== 1 || !data.PaymentID) {
-    throw new Error(data.ResponseMessage || data.ErrorMessage || "Ameria InitPayment failed");
+async function chooseAmeriaCurrency(ctx, session, course) {
+  if (!["light", "classic", "pullups", "handstand"].includes(course)) {
+    session.step = "completed";
+    session.userState = {};
+    await session.save();
+    return ctx.reply("Сначала выберите онлайн-курс.", {
+      reply_markup: new InlineKeyboard().text("Выбрать курс", "online"),
+    });
   }
-  const paymentId = data.PaymentID;
-  const paymentUrl = `${base}/Payments/Pay?id=${paymentId}&lang=${loc}`;
-  const normalizedFullName = normalizePersonName(fullName);
-  const buyId = process.env.AIRTABLE_BUY_ID;
-  const apiKey = process.env.AIRTABLE_API_KEY;
-  const baseId = process.env.AIRTABLE_BASE_ID;
-  const fields = {
-    id_payment: paymentId,
-    Sum: numAmount,
-    Lessons: lessons,
-    Tag: tag,
-    Currency: currency ? [currency] : [],
-    Status: "created",
-    email: String(email || "").slice(0, 255),
-  };
-  if (tgId != null) fields.tgId = Number(tgId);
-  if (normalizedFullName) {
-    fields.FIO = normalizedFullName;
-  }
-  await axios.post(
-    `https://api.airtable.com/v0/${baseId}/${buyId}`,
-    { fields },
-    { headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" } }
-  );
-  const resolvedMeta = resolveFormatAndTariffLabelForPurchase(
-    courseName,
-    tag,
-    lessons,
-    tariffLabel
-  );
-  const airtableTag = normalizePurchaseTagForAirtable(tag);
-  const supabaseTag = resolveSupabasePurchaseTag({
-    tag,
-    airtableTag,
-    lessons,
-    sum: numAmount,
-    currency,
-    format: resolvedMeta.format,
+  session.userState = { studio: course };
+  session.step = "awaiting_online_currency";
+  await session.save();
+  await ctx.reply("Выберите валюту оплаты:", {
+    reply_markup: new InlineKeyboard().text("EUR", "curr_eur").text("USD", "curr_usd"),
   });
-  await upsertPurchaseCreated({
-    sourceChannel: "telegram_bot",
-    email,
-    fi: normalizedFullName,
-    tgid: tgId,
-    createdTime: new Date().toISOString(),
-    purchaseSum: numAmount,
-    currency,
-    lessons,
-    pricePerLesson:
-      Number.isFinite(Number(lessons)) && Number(lessons) > 0
-        ? Number(numAmount) / Number(lessons)
-        : null,
-    idPayment: paymentId,
-    status: "Created",
-    courseName: airtableTag || null,
-    tag: supabaseTag,
-    locale: loc,
-    tariffLabel: tariffLabel || resolvedMeta.tariffLabel || null,
-    studioSlug: courseName || null,
-    format: resolvedMeta.format || null,
-  });
-  return { paymentUrl, paymentId, orderId };
 }
-async function checkAmeriaPayment(paymentId) {
-  const base = (process.env.AMERIA_VPOS_BASE || "").replace(/\/$/, "");
-  const { data } = await axios.post(
-    `${base}/api/VPOS/GetPaymentDetails`,
-    {
-      ClientID: process.env.AMERIA_CLIENT_ID,
-      Username: process.env.AMERIA_USERNAME,
-      Password: process.env.AMERIA_PASSWORD,
-      PaymentID: paymentId,
-    },
-    { headers: { "Content-Type": "application/json" }, timeout: 20000 }
-  );
-  const code = String(data.ResponseCode || data.RespCode || "").trim();
-  const state = String(data.PaymentState || "").toLowerCase();
-  const orderStatus = String(data.OrderStatus || "");
-  let status = "pending";
-  if (code === "00" || state.includes("deposited") || orderStatus === "2") status = "paid";
-  else if (state.includes("refunded")) status = "refunded";
-  else if (state.includes("void")) status = "canceled";
-  else if (state.includes("declined")) status = "declined";
-  else if (state.includes("started") || orderStatus === "0") status = "pending";
-  else status = "error";
 
-  let tgId = null;
-  if (status === "paid") {
-    const rec = await getBuyRecordByPaymentId(paymentId);
-    if (rec) {
-      const fields = rec.fields || {};
-      const currentStatus = String(fields.Status || "").toLowerCase();
-      if (currentStatus !== "paid" && currentStatus !== "granted") {
-        await patchBuyRecord(rec.id, { Status: "paid" });
-      }
-      tgId = fields.tgId ? String(fields.tgId) : null;
-    }
-    await markPurchasePaidAndProcess(paymentId);
+async function repeatAmeriaChoice(ctx, session, userInfo) {
+  if (!canStartAmeriaPayment(ctx.from.id)) return redirectAmeriaToSite(ctx, session);
+  const course = /^ds_(?:eur|usd)_([a-z]+)(?:_start)?$/i.exec(userInfo?.tag)?.[1];
+  if (userInfo?.email?.includes("@")) session.email = userInfo.email;
+  return chooseAmeriaCurrency(ctx, session, course?.toLowerCase());
+}
+
+async function leaveAmeriaChoice(session, action) {
+  const choosingTariff = session?.step === "online_buttons" &&
+    ["EUR", "USD"].includes(session.userState?.currency);
+  if (!choosingTariff && session?.step !== "awaiting_online_currency") return;
+  if (action === "curr_eur" || action === "curr_usd") {
+    session.step = "awaiting_online_currency";
+    return;
   }
-  return {
-    ok: true,
-    paid: status === "paid",
-    status,
-    bank: { code, paymentState: data.PaymentState, orderStatus, reason: data.ResponseMessage || data.ErrorMessage },
-    tgId,
-  };
+  if (actionData[action]?.paymentSystem === "ameria") return;
+
+  // Release only the Ameria selection before dispatching a different callback.
+  const { studio, currency, ...otherState } = session.userState || {};
+  session.userState = otherState;
+  session.step = action === "russian_card" ? "awaiting_card_type" : "completed";
+  await session.save();
 }
-async function finalizeAmeriaGrantByPaymentId(paymentId) {
-  const rec = await getBuyRecordByPaymentId(paymentId);
-  if (!rec) return { granted: false, reason: "not_found" };
-  const currentStatus = String(rec.fields?.Status || "").toLowerCase();
-  if (currentStatus === "granted") return { granted: false, reason: "already_granted" };
-  await patchBuyRecord(rec.id, { Status: "granted" });
-  return { granted: true };
-}
+
 async function pollAmeriaUntilFinal(ctx, paymentId) {
   const intervalMs = 12000;
   const deadline = Date.now() + 20 * 60 * 1000;
-  let networkErrors = 0;
   while (Date.now() < deadline) {
-    try {
-      const r = await checkAmeriaPayment(paymentId);
-      networkErrors = 0;
-      if (r.paid) {
-        const grant = await finalizeAmeriaGrantByPaymentId(paymentId);
-        if (grant.granted) {
-          await ctx.reply("Оплата прошла! Спасибо за покупку.");
-        }
-        return;
-      }
-      if (["declined", "canceled", "refunded", "error"].includes(r.status)) {
-        await ctx.reply("Платёж не подтверждён. Проверьте статус в банке и попробуйте снова.");
-        return;
-      }
-    } catch (_) {
-      networkErrors += 1;
-      if (networkErrors >= 6) {
-        // продолжаем polling, но не шумим в чат/логах
-        networkErrors = 0;
-      }
+    const status = await checkAmeriaPayment(paymentId).catch(() => "pending");
+    // Уведомления об оплате создаёт только process_paid_purchase.
+    if (["paid", "not_found", "invalid"].includes(status)) return;
+    if (["declined", "canceled", "refunded"].includes(status)) {
+      await ctx.reply("Платёж не подтверждён. Проверьте статус в банке.");
+      return;
     }
     await wait(intervalMs);
   }
-  await ctx.reply("Платёж ещё обрабатывается. Если вы уже оплатили, подождите пару минут и повторите проверку.");
+  await ctx.reply("Не удалось подтвердить оплату. Если деньги списаны, обновите страницу возврата банка или напишите в поддержку.");
 }
 
 async function generateSecondPaymentLink(buy, email, tgId, fullName, meta = {}) {
@@ -678,23 +521,10 @@ async function generateSecondPaymentLink(buy, email, tgId, fullName, meta = {}) 
     const paymentLink = await createStripePaymentLink(priceId, paymentId);
     return { paymentLink, paymentId };
   } else if (resolvedProvider === "ameria") {
-    // Ameriabank VPOS для EUR/USD (tgId и fullName передаются аргументами)
-    const tariffId = actionInfo.tag || buy;
-    const tariffLabel = `${actionInfo.lessons} lessons — ${actionInfo.sum} ${currency}`;
-    const { paymentUrl, paymentId: ameriaPaymentId } = await initAmeriaPayment({
-      tgId,
-      amount: actionInfo.sum,
-      currency: actionInfo.currency,
-      email: e,
-      fullName,
-      tariffId,
-      tariffLabel,
-      lessons: actionInfo.lessons,
-      tag: actionInfo.tag,
-      courseName: actionInfo.studio,
-      locale: "ru",
+    return initAmeriaPayment({
+      tariff: actionInfo, tgId, email, fullName,
+      tag: resolveSupabasePurchaseTag({ ...actionInfo, format: "ds" }),
     });
-    return { paymentLink: paymentUrl, paymentId: ameriaPaymentId, isAmeria: true };
   }
 
   throw new Error("Неизвестная платёжная система");
@@ -3164,58 +2994,27 @@ app.use(bodyParser.json()); // Используем JSON для обработк
 app.use(bodyParser.urlencoded({ extended: true }));
 
 // --- Ameria VPOS HTTP routes ---
-app.post("/payments/ameria/init", async (req, res) => {
-  try {
-    const { amount, currency, email, fullName, tariffId, tariffLabel, courseName, locale, tgId, lessons, tag } = req.body || {};
-    const numAmount = Number(amount);
-    if (!Number.isFinite(numAmount) || numAmount <= 0 || !currency || !email) {
-      return res.status(400).json({ ok: false, error: "amount, currency, email required" });
-    }
-    if (!["EUR", "USD"].includes(String(currency).toUpperCase())) {
-      return res.status(400).json({ ok: false, error: "currency must be EUR or USD" });
-    }
-    const result = await initAmeriaPayment({
-      tgId: tgId || null,
-      amount: numAmount,
-      currency: String(currency).toUpperCase(),
-      email,
-      fullName,
-      tariffId: tariffId || "",
-      tariffLabel: tariffLabel || `${amount} ${currency}`,
-      lessons: lessons || 1,
-      tag: tag || "",
-      courseName: courseName || "",
-      locale: locale || "ru",
-    });
-    return res.json(result);
-  } catch (e) {
-    logError("ameria_init_failed", e);
-    return res.status(500).json({ ok: false, error: e.message || "Init failed" });
+// Заказ создаётся только по тарифу из Telegram, не из произвольного HTTP payload.
+app.post("/payments/ameria/init", (_req, res) => res.sendStatus(410));
+app.get("/pay/ameria/return", async (req, res) => {
+  res.set("Cache-Control", "no-store").type("text");
+  if (req.method === "HEAD") return res.end();
+  const q = req.query;
+  const paymentId = q.paymentID ?? q.PaymentID ?? q.paymentId ?? q.paymentid ?? q.id;
+  const status = await checkAmeriaPayment(paymentId).catch(() => "unverified");
+  if (status === "paid") return res.send("Оплата подтверждена. Вернитесь в бот.");
+  if (["declined", "canceled", "refunded"].includes(status)) {
+    return res.send("Платёж не подтверждён. Проверьте статус в банке.");
   }
-});
-app.get("/pay/ameria/return", (req, res) => {
-  const loc = (req.query.locale || "ru").toLowerCase().startsWith("en") ? "en" : "ru";
-  const code = String(req.query.responseCode || req.query.resposneCode || "").trim();
-  const isSuccess = code === "00";
-  const isDeclined = code && code !== "00" && code !== "";
-  let msg;
-  if (loc === "en") {
-    msg = isSuccess ? "Payment completed. You can return to the bot — confirmation will arrive shortly." : isDeclined ? "Payment was not completed. Return to the bot to try again or check status." : "Payment is being processed. Return to the bot — confirmation will arrive within a few minutes.";
-  } else {
-    msg = isSuccess ? "Оплата проведена. Вы можете вернуться в бота — подтверждение придёт в течение нескольких минут." : isDeclined ? "Оплата не прошла. Вернитесь в бота — можно повторить или проверить статус." : "Платёж обрабатывается. Вернитесь в бота — подтверждение придёт в течение нескольких минут.";
-  }
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.send(`<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><p>${msg}</p></body></html>`);
+  return res.send("Оплата пока не подтверждена. Обновите эту страницу позже или напишите в поддержку.");
 });
 app.post("/payments/ameria/check", async (req, res) => {
   try {
-    const { paymentId } = req.body || {};
-    if (!paymentId) return res.status(400).json({ ok: false, error: "paymentId required" });
-    const result = await checkAmeriaPayment(paymentId);
-    return res.json(result);
-  } catch (e) {
-    logError("ameria_check_failed", e, { payment_id: safeScalar(req.body?.paymentId) });
-    return res.status(500).json({ ok: false, error: e.message || "Check failed" });
+    const status = await checkAmeriaPayment(req.body?.paymentId);
+    const http = status === "invalid" ? 400 : status === "not_found" ? 404 : 200;
+    return res.status(http).json({ ok: http === 200 && status !== "unverified", paid: status === "paid", status });
+  } catch {
+    return res.status(503).json({ ok: false, paid: false, status: "unverified" });
   }
 });
 
@@ -3894,6 +3693,12 @@ bot.on("callback_query:data", async (ctx) => {
         .add({ text: "Санкт-Петербург", callback_data: "city_spb" }),
     });
   }
+  // Recheck the sender even on old currency and tariff buttons.
+  if ((action === "foreign_card" || action === "curr_eur" || action === "curr_usd" ||
+       actionData[action]?.paymentSystem === "ameria") && !canStartAmeriaPayment(ctx.from.id)) {
+    return redirectAmeriaToSite(ctx, session);
+  }
+  await leaveAmeriaChoice(session, action);
   if (action === "online") {
     // Сохраняем выбранный формат
     session.city = "online";
@@ -4272,15 +4077,13 @@ bot.on("callback_query:data", async (ctx) => {
       session.step = "online_buttons";
       await session.save();
     } else if (action === "foreign_card") {
-      console.log("Выбрали зарубежную карту — направляю на сайт");
-      session.step = "completed";
-      await session.save();
-      await ctx.reply(
-        "Для выбора тарифа и оплаты зарубежной картой перейдите, пожалуйста, на сайт — в боте эта функция появится чуть позже.\n\nhttps://www.idocalisthenics.com/ru#pricing-top"
-      );
+      await chooseAmeriaCurrency(ctx, session, ameriaCourse(session.studio));
     }
   } else if (session.step === "awaiting_online_currency") {
-    const studio = session.userState?.studio || "classic";
+    const studio = session.userState?.studio;
+    if (!studio) return chooseAmeriaCurrency(ctx, session);
+    if (action !== "curr_eur" && action !== "curr_usd") return chooseAmeriaCurrency(ctx, session, studio);
+    session.userState = { studio, currency: action === "curr_eur" ? "EUR" : "USD" };
     if (action === "curr_eur") {
       await ctx.reply("Выберите подходящий тариф для оплаты:", {
         reply_markup: new InlineKeyboard()
@@ -4328,6 +4131,12 @@ bot.on("callback_query:data", async (ctx) => {
     }
   } else if (session.step === "online_buttons") {
     const actionInfo = actionData[ctx.callbackQuery.data];
+    if (actionInfo?.paymentSystem === "ameria" &&
+        (!session.userState?.studio || actionInfo.currency !== session.userState.currency ||
+          ameriaCourse(actionInfo.studio) !== session.userState.studio ||
+          !actionInfo.tag.endsWith(`_${session.userState.studio}_start`))) {
+      return chooseAmeriaCurrency(ctx, session, session.userState?.studio);
+    }
     try {
       const purchaseName =
         normalizePersonName(session?.name) ||
@@ -4357,8 +4166,7 @@ bot.on("callback_query:data", async (ctx) => {
 
       await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`);
       if (isAmeria) {
-        // Статус подтверждаем только через GetPaymentDetails.
-        pollAmeriaUntilFinal(ctx, paymentId);
+        pollAmeriaUntilFinal(ctx, paymentId).catch(() => console.warn("ameria_poll_failed"));
       } else {
         await thirdTwoToAirtable(
           ctx.from.id,
@@ -4376,9 +4184,13 @@ bot.on("callback_query:data", async (ctx) => {
       session.step = "completed";
       await session.save();
     } catch (err) {
-      logError("online_payment_link_generation_failed", err, {
-        tg: safeLogTgId(ctx.from?.id),
-      });
+      if (actionInfo?.paymentSystem === "ameria") {
+        if (!err?.ameriaReported) console.warn("ameria_payment", { stage: "checkout", reason: "checkout_failed" });
+      } else {
+        logError("online_payment_link_generation_failed", err, {
+          tg: safeLogTgId(ctx.from?.id),
+        });
+      }
       await ctx.reply("Не удалось сформировать ссылку на оплату. Попробуйте позже или напишите в поддержку.");
     }
     await ctx.answerCallbackQuery();
@@ -4500,6 +4312,7 @@ bot.on("callback_query:data", async (ctx) => {
       const session = await Session.findOne({ userId: tgId.toString() });
       if (userInfo) {
         const { tag, currency, oldPrices } = userInfo;
+        if (/^ds_(eur|usd)(_|$)/i.test(tag)) return repeatAmeriaChoice(ctx, session, userInfo);
         console.log("Проверяю тариф для продолжения тренировок.");
         const keyboard = generateKeyboard(tag, oldPrices);
         if (keyboard) {
@@ -4524,6 +4337,10 @@ bot.on("callback_query:data", async (ctx) => {
     }
   } else if (action.startsWith("buy")) {
     const userInfo = await getUserInfo(ctx.from.id);
+    if (actionData[action]?.paymentSystem === "ameria") {
+      // Старые кнопки продления не содержат однозначного курса и актуального тарифа.
+      return repeatAmeriaChoice(ctx, session, userInfo);
+    }
     const email = userInfo?.email || session?.email;
     const tag = userInfo?.tag || "Отсутствует";
 
@@ -4557,7 +4374,7 @@ bot.on("callback_query:data", async (ctx) => {
         currency: actionInfo?.currency,
         locale: "ru",
       };
-      const { paymentLink, paymentId, isAmeria, isYooKassa } = await generateSecondPaymentLink(
+      const { paymentLink, paymentId, isYooKassa } = await generateSecondPaymentLink(
         action,
         email,
         ctx.from.id,
@@ -4566,21 +4383,17 @@ bot.on("callback_query:data", async (ctx) => {
       );
 
       await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`);
-      if (isAmeria) {
-        pollAmeriaUntilFinal(ctx, paymentId);
-      } else {
-        await thirdTwoToAirtable(
-          ctx.from.id,
-          paymentId,
-          actionInfo.sum,
-          actionInfo.lessons,
-          actionInfo.tag,
-          {
-            ...purchaseMeta,
-            paymentProvider: isYooKassa ? "yookassa" : "robokassa",
-          }
-        );
-      }
+      await thirdTwoToAirtable(
+        ctx.from.id,
+        paymentId,
+        actionInfo.sum,
+        actionInfo.lessons,
+        actionInfo.tag,
+        {
+          ...purchaseMeta,
+          paymentProvider: isYooKassa ? "yookassa" : "robokassa",
+        }
+      );
     } catch (err) {
       logError("existing_client_payment_link_generation_failed", err, {
         tg: safeLogTgId(ctx.from?.id),
@@ -4615,70 +4428,6 @@ bot.on("message:text", async (ctx) => {
       userState: {},
     });
     await session.save();
-  }
-
-  // Тест генерации Ameria-ссылок только для одного аккаунта
-  if (tgId === 53928252 && userMessage === "/ameria_test") {
-    const userInfo = await getUserInfo(tgId);
-    const email = String(session?.email || userInfo?.email || "").trim();
-    const fullName =
-      normalizePersonName(userInfo?.fio) ||
-      normalizePersonName(session?.name) ||
-      normalizePersonName(
-        [ctx.from?.first_name, ctx.from?.last_name]
-          .filter(Boolean)
-          .join(" ")
-      ) ||
-      null;
-
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      await ctx.reply("Не найден корректный email для генерации Ameria-ссылок.");
-      return;
-    }
-
-    try {
-      const [pay2, pay3] = await Promise.all([
-        initAmeriaPayment({
-          tgId,
-          amount: 2,
-          currency: "EUR",
-          email,
-          fullName,
-          tariffId: "ameria_test_2_eur",
-          tariffLabel: "Ameria test 2 EUR",
-          lessons: 1,
-          tag: "ameria_test",
-          courseName: "Ameria test",
-          locale: "ru",
-        }),
-        initAmeriaPayment({
-          tgId,
-          amount: 3,
-          currency: "EUR",
-          email,
-          fullName,
-          tariffId: "ameria_test_3_eur",
-          tariffLabel: "Ameria test 3 EUR",
-          lessons: 1,
-          tag: "ameria_test",
-          courseName: "Ameria test",
-          locale: "ru",
-        }),
-      ]);
-
-      const kb = new InlineKeyboard()
-        .url("Оплатить 2 EUR", pay2.paymentUrl)
-        .row()
-        .url("Оплатить 3 EUR", pay3.paymentUrl);
-
-      await ctx.reply("Тестовые ссылки Ameria (только для проверки):", {
-        reply_markup: kb,
-      });
-    } catch (error) {
-      logError("ameria_test_init_failed", error, { tg: safeLogTgId(tgId) });
-      await ctx.reply("Не удалось сгенерировать Ameria-ссылки. Проверьте AMERIA_* env.");
-    }
-    return;
   }
 
   if (session.userState?.awaitingDeposit === true) {
@@ -5191,6 +4940,7 @@ bot.on("message:text", async (ctx) => {
       await ctx.reply("Не удалось определить студию. Напишите менеджеру @IDC_Manager.");
     }
   } else if (userMessage === "Купить онлайн тренировки") {
+    await leaveAmeriaChoice(session);
     const tgId = ctx.from.id;
     const userInfo = await getUserInfo(tgId);
     console.log("нажал купить онлайн тренировки");
@@ -5200,10 +4950,8 @@ bot.on("message:text", async (ctx) => {
       await ctx.reply("Выберите тариф:", {
         reply_markup: keyboard,
       });
-    } else if (userInfo.tag.includes("ds") && userInfo.tag.includes("eur")) {
-      await ctx.reply(
-        "Для выбора тарифа и оплаты зарубежной картой перейдите, пожалуйста, на сайт — в боте эта функция появится чуть позже.\n\nhttps://www.idocalisthenics.com/ru#pricing-top"
-      );
+    } else if (/^ds_(eur|usd)(_|$)/i.test(userInfo.tag)) {
+      await repeatAmeriaChoice(ctx, session, userInfo);
     } else if (!userInfo.tag.includes("ds")) {
       const keyboard = generateKeyboard("ds_rub");
       await ctx.reply("Выберите тариф:", {
