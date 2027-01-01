@@ -25,7 +25,9 @@ const {
   getYooKassaConfig,
 } = require("./lib/payments/yookassa");
 const { resolveTelegramPaymentProvider } = require("./lib/payments/provider");
-const { ameriaCourse, canStartAmeriaPayment, initAmeriaPayment, checkAmeriaPayment } = require("./lib/payments/ameria");
+const {
+  ameriaCourse, canStartAmeriaPayment, initAmeriaPayment, checkAmeriaPayment, reportIssue: reportAmeriaIssue,
+} = require("./lib/payments/ameria");
 const {
   getClientInfoByTgId,
   updateClientFuturePlan,
@@ -4137,6 +4139,7 @@ bot.on("callback_query:data", async (ctx) => {
           !actionInfo.tag.endsWith(`_${session.userState.studio}_start`))) {
       return chooseAmeriaCurrency(ctx, session, session.userState?.studio);
     }
+    let ameriaStage = "checkout";
     try {
       const purchaseName =
         normalizePersonName(session?.name) ||
@@ -4164,8 +4167,10 @@ bot.on("callback_query:data", async (ctx) => {
         purchaseMeta
       );
 
+      if (isAmeria) ameriaStage = "telegram_send";
       await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`);
       if (isAmeria) {
+        ameriaStage = "session_save";
         pollAmeriaUntilFinal(ctx, paymentId).catch(() => console.warn("ameria_poll_failed"));
       } else {
         await thirdTwoToAirtable(
@@ -4185,7 +4190,7 @@ bot.on("callback_query:data", async (ctx) => {
       await session.save();
     } catch (err) {
       if (actionInfo?.paymentSystem === "ameria") {
-        if (!err?.ameriaReported) console.warn("ameria_payment", { stage: "checkout", reason: "checkout_failed" });
+        if (!err?.ameriaReported) reportAmeriaIssue(ameriaStage, "unexpected");
       } else {
         logError("online_payment_link_generation_failed", err, {
           tg: safeLogTgId(ctx.from?.id),

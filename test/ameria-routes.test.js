@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const axios = require("axios");
 const { InlineKeyboard, Keyboard } = require("grammy");
-const { ameriaCourse, canStartAmeriaPayment } = require("../lib/payments/ameria");
+const { ameriaCourse, canStartAmeriaPayment, reportIssue } = require("../lib/payments/ameria");
 
 const source = fs.readFileSync(require.resolve("../index.js"), "utf8");
 const noop = () => {};
@@ -25,6 +25,7 @@ function app(t, useYoo = false) {
   const events = [];
   const session = { email: "buyer@example.invalid", step: "completed", save: noop, userState: {} };
   const state = { session, events, orders: [], checks: [], messages: [], logs: [], result: "paid" };
+  t.mock.method(console, "warn", (...args) => state.logs.push(args));
   const payment = {
     id: "yoo-payment", status: "succeeded", recipient: { account_id: "mock" },
     confirmation: { confirmation_url: "https://yoo.invalid/pay" },
@@ -70,7 +71,7 @@ function app(t, useYoo = false) {
     "./lib/payments/provider": require("../lib/payments/provider"),
     "./lib/payments/yookassa": require("../lib/payments/yookassa"),
     "./lib/payments/ameria": {
-      ameriaCourse, canStartAmeriaPayment,
+      ameriaCourse, canStartAmeriaPayment, reportIssue,
       async initAmeriaPayment(input) {
         if (state.initError) throw state.initError;
         state.orders.push(input);
@@ -119,6 +120,7 @@ function app(t, useYoo = false) {
   const ctx = {
     from: { id: 123, first_name: "Buyer" }, answerCallbackQuery: noop,
     reply: async (text, options) => {
+      if (state.sendError && text.startsWith("Для оплаты")) throw state.sendError;
       state.messages.push(text);
       state.buttons = options?.reply_markup?.inline_keyboard?.flat().map(btn => btn.callback_data);
     },
@@ -325,9 +327,25 @@ test("Ameria checkout never forwards exceptions to the general logger or repeats
   bot.initError = new Error(bot.session.email);
   await bot.click("buy_11_light_eur");
   assert.deepEqual(structuredClone(bot.logs), [
-    ["ameria_payment", { stage: "checkout", reason: "checkout_failed" }],
+    ["ameria_payment", { stage: "checkout", reason: "unexpected" }],
   ]);
 });
+
+for (const stage of ["telegram_send", "session_save"]) {
+  test(`Ameria reports ${stage} once without the exception or buyer details`, async t => {
+    const bot = app(t);
+    Object.assign(bot.session, { step: "awaiting_card_type", studio: "calisthenics_light" });
+    await bot.click("foreign_card");
+    await bot.click("curr_eur");
+    const error = Object.assign(new Error(bot.session.email), { code: bot.session.email });
+    if (stage === "telegram_send") bot.sendError = error;
+    else bot.session.save = async () => { throw error; };
+    await bot.click("buy_11_light_eur");
+    assert.equal(bot.orders.length, 1);
+    assert.equal(bot.checks.length, stage === "telegram_send" ? 0 : 1);
+    assert.deepEqual(bot.logs, [["ameria_payment", { stage, reason: "unexpected" }]]);
+  });
+}
 
 test("BackURL, check and polling share server verification; browser data cannot authorize payment", async t => {
   const bot = app(t);

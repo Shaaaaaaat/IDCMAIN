@@ -58,6 +58,7 @@ function setup(t) {
         if (init.method === "POST") {
           db.calls.push("insert");
           assert.equal(searchParams.has("on_conflict"), false);
+          if (db.insertReply) return db.insertReply(body);
           if (db.row || db.failInsert) return fail();
           db.row = { ...body, processed_at: null, paid_at: null };
           return Response.json(db.insertResponse ?? projection(), { status: 201 });
@@ -78,13 +79,17 @@ function setup(t) {
       },
     },
   });
-  t.mock.method(server, "getSupabaseServerClient", () => client);
+  t.mock.method(server, "getSupabaseServerClient", options => {
+    if (!db.clientUnavailable) return client;
+    assert.equal(options.logInitError, false);
+    return null;
+  });
   t.mock.method(server, "isSupabasePurchasesWriteEnabled", () => db.writes);
   db.logs = [];
   t.mock.method(console, "warn", (...args) => db.logs.push(args));
   t.mock.method(console, "error", (...args) => db.logs.push(args));
   t.mock.method(axios, "post", async (url, body) => {
-    if (db.networkError) throw Object.assign(new Error(order.email), { config: { data: body } });
+    if (db.networkError) throw Object.assign(new Error(order.email), { config: { data: body } }, db.networkError);
     if (url === "https://vpos.invalid/VPOS/api/VPOS/InitPayment") {
       db.calls.push("init");
       db.init = body;
@@ -120,6 +125,75 @@ test("InitPayment requires one exact allowed Telegram sender before any external
   await assert.rejects(initAmeriaPayment(order), /ameria_disabled/);
   assert.deepEqual(db.calls, []);
   assert.deepEqual(db.logs, []);
+});
+
+test("checkout identifies invalid order fields before any request without logging values", async t => {
+  const { db, initAmeriaPayment } = setup(t);
+  for (const [changes, reason] of [
+    [{ email: " " }, "missing_email"], [{ email: order.fullName }, "invalid_email"],
+    [{ tariff: null }, "invalid_tariff"], [{ tag: "long36" }, "tariff_lessons_mismatch"],
+    [{ tariff: { ...order.tariff, studio: order.email } }, "invalid_course"],
+    [{ tariff: { ...order.tariff, currency: undefined } }, "invalid_currency"],
+    [{ tariff: { ...order.tariff, tag: order.email } }, "course_tag_mismatch"],
+    [{ tariff: { ...order.tariff, sum: 0 } }, "invalid_amount"],
+  ]) {
+    await assert.rejects(initAmeriaPayment({ ...order, ...changes }), /ameria_invalid_order/);
+    assert.deepEqual(db.logs.splice(0), [["ameria_payment", { stage: "order", reason }]]);
+  }
+  assert.deepEqual(db.calls, []);
+});
+
+test("configuration failures have distinct safe reasons and never call the bank", async t => {
+  const { db, initAmeriaPayment } = setup(t);
+  const valid = { ...process.env };
+  for (const [changes, reason] of [
+    [{ APP_BASE_URL: order.email }, "invalid_app_base_url"],
+    [{ AMERIA_VPOS_BASE: "http://vpos.invalid" }, "invalid_vpos_base"],
+    [{ AMERIA_CLIENT_ID: "" }, "missing_client_id"],
+    [{ AMERIA_USERNAME: "" }, "missing_bank_credentials"],
+    [{ AMERIA_PASSWORD: "" }, "missing_bank_credentials"],
+    [{}, "supabase_write_disabled"], [{}, "supabase_client_unavailable"],
+  ]) {
+    process.env = { ...valid, ...changes };
+    db.writes = reason !== "supabase_write_disabled";
+    db.clientUnavailable = reason === "supabase_client_unavailable";
+    await assert.rejects(initAmeriaPayment(order));
+    assert.deepEqual(db.logs.splice(0), [["ameria_payment", { stage: "config", reason }]]);
+  }
+  assert.deepEqual(db.calls, []);
+});
+
+test("bank transport logs only validated HTTP status or a fixed category", async t => {
+  const { db, initAmeriaPayment } = setup(t);
+  for (const [error, reason] of [
+    [{ code: "ETIMEDOUT" }, "timeout"],
+    [{ response: { status: 401, data: order } }, "http_401"],
+    [{ code: order.email, response: { status: order.email } }, "request_failed"],
+  ]) {
+    db.networkError = error;
+    await assert.rejects(initAmeriaPayment(order), /ameria_request_failed/);
+    const id = db.logs[0][1].purchase_id;
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(db.logs.splice(0), [["ameria_payment", { stage: "InitPayment", reason, purchase_id: id }]]);
+  }
+  assert.equal(db.row, undefined);
+});
+
+test("insert failures distinguish transport, PostgREST and returned fields without logging rows", async t => {
+  const { db, initAmeriaPayment } = setup(t);
+  for (const [reply, reason] of [
+    [() => { throw new Error(order.email); }, "transport_failed"],
+    [() => Response.json({ code: "23505", details: order }, { status: 409 }), "postgrest_23505"],
+    [() => Response.json({ code: order.email, message: order.fullName }, { status: 403 }), "postgrest_http_403"],
+    [() => new Response(null, { status: 201 }), "missing_row"],
+    [body => Response.json({ ...body, id: order.email }), "mismatch_id"],
+    [body => Response.json({ ...body, currency: order.email }), "mismatch_currency"],
+  ]) {
+    db.insertReply = reply;
+    await assert.rejects(initAmeriaPayment(order), /ameria_order_not_saved/);
+    assert.deepEqual(db.calls.splice(0), ["init", "insert"]);
+    assert.deepEqual(db.logs.splice(0), [["ameria_payment", { stage: "supabase_insert", reason }]]);
+  }
 });
 
 test("the pilot switch blocks new links but existing payments still settle after restart", async t => {
