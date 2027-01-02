@@ -54,7 +54,7 @@ function app(t, useYoo = false) {
     express: () => ({
       get(path, fn) { routes[`GET ${path}`] = fn; },
       post(path, fn) { routes[`POST ${path}`] = fn; },
-      listen: noop, use: noop,
+      listen(_port, fn) { state.started = fn; }, use: noop,
     }),
     "body-parser": { json: noop, urlencoded: noop },
     crypto: { ...crypto, randomInt: () => 12345 },
@@ -71,13 +71,31 @@ function app(t, useYoo = false) {
     "./lib/payments/provider": require("../lib/payments/provider"),
     "./lib/payments/yookassa": require("../lib/payments/yookassa"),
     "./lib/payments/ameria": {
-      ameriaCourse, canStartAmeriaPayment, reportIssue,
+      ameriaCourse, reportIssue,
+      async checkAmeriaPayment(id) {
+        state.checks.push(id);
+        if (state.result === "error") throw new Error("mock");
+        return state.result;
+      },
+    },
+    "./lib/payments/ameria-vercel": {
+      canStartAmeriaPayment,
+      newCheckoutId: require("../lib/payments/ameria-vercel").newCheckoutId,
+      async recoverVercelPayments(resume) {
+        for (const id of state.pending || []) resume(id);
+      },
+      async recheckVercelPayment(tgId, id) {
+        if (tgId !== 123 || state.orders[0]?.checkoutId !== id) return "invalid";
+        state.manual = (state.manual || 0) + 1;
+        if (state.result === "error") throw new Error(session.email);
+        return state.result;
+      },
       async initAmeriaPayment(input) {
         if (state.initError) throw state.initError;
         state.orders.push(input);
         return { paymentId: "ameria-id", paymentLink: "https://bank.invalid/pay", isAmeria: true };
       },
-      async checkAmeriaPayment(id) {
+      async checkVercelPayment(id) {
         state.checks.push(id);
         if (state.result === "error") throw new Error("mock");
         return state.result;
@@ -112,9 +130,14 @@ function app(t, useYoo = false) {
       log: noop, error: (...args) => state.logs.push(args), warn: (...args) => state.logs.push(args),
     },
     process: { env: process.env },
-    URL, URLSearchParams,
+    URL, URLSearchParams, setTimeout,
   };
   vm.runInNewContext(source, sandbox, { filename: "bot-under-test.js" });
+  state.fastForwardPoll = () => {
+    let now = Date.now();
+    sandbox.Date = class extends Date { static now() { return now; } };
+    sandbox.wait = async ms => { now += ms; };
+  };
   sandbox.getUserInfo = async () => state.user;
   sandbox.updateAirtableRecord = noop;
   const ctx = {
@@ -144,6 +167,61 @@ function app(t, useYoo = false) {
 }
 
 const site = "https://www.idocalisthenics.com/ru#pricing-top";
+test("startup resumes checks only; duplicate work is coalesced and never initializes an order", async t => {
+  const bot = app(t);
+  bot.pending = ["first-payment", "first-payment", "second-payment"];
+  bot.started();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(bot.checks, ["first-payment", "second-payment"]);
+  assert.equal(bot.messages.length + bot.orders.length + bot.logs.length, 0);
+});
+
+test("a failed reply keeps the same checkout ID for the next attempt", async t => {
+  const bot = app(t);
+  Object.assign(bot.session, { studio: "handstand", step: "awaiting_card_type" });
+  await bot.click("foreign_card");
+  await bot.click("curr_usd");
+  bot.sendError = new Error("mock");
+  await bot.click("buy_132_handstand_usd");
+  bot.sendError = null;
+  await bot.click("buy_132_handstand_usd");
+  assert.equal(bot.orders.length, 2);
+  assert.equal(bot.orders[0].checkoutId, bot.orders[1].checkoutId);
+  assert.equal(bot.checks.length, 1);
+});
+
+test("after 20 minutes the original button rechecks the exact purchase without re-init or session changes", async t => {
+  const bot = app(t);
+  bot.fastForwardPoll();
+  bot.result = "pending";
+  Object.assign(bot.session, { studio: "handstand", step: "awaiting_card_type" });
+  await bot.click("foreign_card");
+  await bot.click("curr_usd");
+  await bot.click("buy_132_handstand_usd");
+  const button = bot.buttons[0];
+  assert.equal(button, `ameria_check:${bot.orders[0].checkoutId}`);
+  assert.ok(Buffer.byteLength(button) <= 64);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(bot.checks.length, 100);
+  assert.match(bot.messages.at(-1), /Проверить оплату/);
+  bot.session.step = "other";
+  bot.session.userState = { unrelated: true };
+  await bot.click(button, 456);
+  assert.match(bot.messages.at(-1), /не найден/);
+  bot.result = "error";
+  await bot.click(button);
+  assert.match(bot.messages.at(-1), /не платите повторно/);
+  bot.result = "paid";
+  await bot.click(button);
+  assert.match(bot.messages.at(-1), /Покупка зачислена/);
+  assert.equal(bot.manual, 2);
+  assert.equal(bot.checks.length, 100);
+  assert.equal(bot.orders.length, 1);
+  assert.equal(bot.session.step, "other");
+  assert.equal(bot.session.userState.unrelated, true);
+  assert.deepEqual(bot.logs, []);
+});
+
 for (const mode of ["other sender", "not configured", "invalid configuration"]) {
   test(`Ameria pilot: site only for ${mode}, including old buttons and renewals`, async t => {
     const bot = app(t);
@@ -206,6 +284,7 @@ test("existing four-course menu and all 32 EUR/USD choices retain prices, durati
         assert.equal(bot.buttons.length, 4);
         await bot.click(bot.buttons[i]);
         const { tariff, tag } = bot.orders.at(-1);
+        assert.match(bot.orders.at(-1).checkoutId, /-8b01-/);
         assert.equal(bot.orders.at(-1).tgId, 123);
         assert.equal(tariff.studio, studio);
         assert.equal(tariff.sum, price);
@@ -347,7 +426,7 @@ for (const stage of ["telegram_send", "session_save"]) {
   });
 }
 
-test("BackURL, check and polling share server verification; browser data cannot authorize payment", async t => {
+test("legacy Railway BackURL and check still use server verification, not browser data", async t => {
   const bot = app(t);
   delete process.env.AMERIA_TEST_TG_ID;
   const path = "GET /pay/ameria/return";
