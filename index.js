@@ -26,8 +26,11 @@ const {
 } = require("./lib/payments/yookassa");
 const { resolveTelegramPaymentProvider } = require("./lib/payments/provider");
 const {
-  ameriaCourse, canStartAmeriaPayment, initAmeriaPayment, checkAmeriaPayment, reportIssue: reportAmeriaIssue,
+  ameriaCourse, checkAmeriaPayment, reportIssue: reportAmeriaIssue,
 } = require("./lib/payments/ameria");
+const {
+  canStartAmeriaPayment, newCheckoutId, initAmeriaPayment, checkVercelPayment, recheckVercelPayment, recoverVercelPayments,
+} = require("./lib/payments/ameria-vercel");
 const {
   getClientInfoByTgId,
   updateClientFuturePlan,
@@ -433,26 +436,45 @@ async function leaveAmeriaChoice(session, action) {
   if (actionData[action]?.paymentSystem === "ameria") return;
 
   // Release only the Ameria selection before dispatching a different callback.
-  const { studio, currency, ...otherState } = session.userState || {};
+  const { studio, currency, checkoutId, ...otherState } = session.userState || {};
   session.userState = otherState;
   session.step = action === "russian_card" ? "awaiting_card_type" : "completed";
   await session.save();
+}
+
+const activeAmeriaChecks = new Set();
+
+function startAmeriaCheck(paymentId, ctx) {
+  if (activeAmeriaChecks.has(paymentId)) return;
+  activeAmeriaChecks.add(paymentId);
+  pollAmeriaUntilFinal(ctx, paymentId)
+    .catch(() => console.warn("ameria_poll_failed"))
+    .finally(() => activeAmeriaChecks.delete(paymentId));
+}
+
+async function resumeAmeriaChecks() {
+  try {
+    await recoverVercelPayments(id => startAmeriaCheck(id));
+  } catch {
+    console.warn("ameria_recovery_failed");
+    setTimeout(resumeAmeriaChecks, 60_000).unref();
+  }
 }
 
 async function pollAmeriaUntilFinal(ctx, paymentId) {
   const intervalMs = 12000;
   const deadline = Date.now() + 20 * 60 * 1000;
   while (Date.now() < deadline) {
-    const status = await checkAmeriaPayment(paymentId).catch(() => "pending");
+    const status = await checkVercelPayment(paymentId).catch(() => "pending");
     // Уведомления об оплате создаёт только process_paid_purchase.
     if (["paid", "not_found", "invalid"].includes(status)) return;
     if (["declined", "canceled", "refunded"].includes(status)) {
-      await ctx.reply("Платёж не подтверждён. Проверьте статус в банке.");
+      await ctx?.reply("Платёж не подтверждён. Проверьте статус в банке.");
       return;
     }
     await wait(intervalMs);
   }
-  await ctx.reply("Не удалось подтвердить оплату. Если деньги списаны, обновите страницу возврата банка или напишите в поддержку.");
+  await ctx?.reply("Не удалось подтвердить оплату. Нажмите «Проверить оплату» под ссылкой. Если деньги списаны, не платите повторно.");
 }
 
 async function generateSecondPaymentLink(buy, email, tgId, fullName, meta = {}) {
@@ -524,7 +546,7 @@ async function generateSecondPaymentLink(buy, email, tgId, fullName, meta = {}) 
     return { paymentLink, paymentId };
   } else if (resolvedProvider === "ameria") {
     return initAmeriaPayment({
-      tariff: actionInfo, tgId, email, fullName,
+      checkoutId: meta.checkoutId, tariff: actionInfo, tgId, email, fullName,
       tag: resolveSupabasePurchaseTag({ ...actionInfo, format: "ds" }),
     });
   }
@@ -3140,6 +3162,7 @@ app.post("/webhook/robokassa", async (req, res) => {
 const HTTP_PORT = process.env.PORT || 3000;
 app.listen(HTTP_PORT, () => {
   console.log(`HTTP server listening on port ${HTTP_PORT}`);
+  void resumeAmeriaChecks();
 });
 
 // Обработчик команд бота
@@ -3347,6 +3370,17 @@ bot.command("start", async (ctx) => {
 // Обработчик выбора города
 bot.on("callback_query:data", async (ctx) => {
   const action = ctx.callbackQuery.data;
+  if (action.startsWith("ameria_check:")) {
+    await ctx.answerCallbackQuery();
+    const status = await recheckVercelPayment(ctx.from.id, action.slice("ameria_check:".length))
+      .catch(() => "unverified");
+    if (status === "invalid" || status === "not_found") return ctx.reply("Платёж не найден.");
+    if (status === "paid") return ctx.reply("Оплата подтверждена. Покупка зачислена.");
+    if (["declined", "canceled", "refunded"].includes(status)) {
+      return ctx.reply("Платёж не подтверждён. Проверьте статус в банке.");
+    }
+    return ctx.reply("Оплата пока не подтверждена. Проверьте позже. Если деньги списаны, не платите повторно.");
+  }
   const session = await Session.findOne({ userId: ctx.from.id.toString() });
 
   if (action === "lesson_1") {
@@ -4085,7 +4119,7 @@ bot.on("callback_query:data", async (ctx) => {
     const studio = session.userState?.studio;
     if (!studio) return chooseAmeriaCurrency(ctx, session);
     if (action !== "curr_eur" && action !== "curr_usd") return chooseAmeriaCurrency(ctx, session, studio);
-    session.userState = { studio, currency: action === "curr_eur" ? "EUR" : "USD" };
+    session.userState = { studio, currency: action === "curr_eur" ? "EUR" : "USD", checkoutId: newCheckoutId() };
     if (action === "curr_eur") {
       await ctx.reply("Выберите подходящий тариф для оплаты:", {
         reply_markup: new InlineKeyboard()
@@ -4134,7 +4168,7 @@ bot.on("callback_query:data", async (ctx) => {
   } else if (session.step === "online_buttons") {
     const actionInfo = actionData[ctx.callbackQuery.data];
     if (actionInfo?.paymentSystem === "ameria" &&
-        (!session.userState?.studio || actionInfo.currency !== session.userState.currency ||
+        (!session.userState?.checkoutId || !session.userState.studio || actionInfo.currency !== session.userState.currency ||
           ameriaCourse(actionInfo.studio) !== session.userState.studio ||
           !actionInfo.tag.endsWith(`_${session.userState.studio}_start`))) {
       return chooseAmeriaCurrency(ctx, session, session.userState?.studio);
@@ -4164,14 +4198,16 @@ bot.on("callback_query:data", async (ctx) => {
         session.email,
         ctx.from.id,
         purchaseName,
-        purchaseMeta
+        actionInfo?.paymentSystem === "ameria" ? { checkoutId: session.userState.checkoutId } : purchaseMeta
       );
 
       if (isAmeria) ameriaStage = "telegram_send";
-      await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`);
+      await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`, isAmeria ? {
+        reply_markup: new InlineKeyboard().text("Проверить оплату", `ameria_check:${session.userState.checkoutId}`),
+      } : undefined);
       if (isAmeria) {
         ameriaStage = "session_save";
-        pollAmeriaUntilFinal(ctx, paymentId).catch(() => console.warn("ameria_poll_failed"));
+        startAmeriaCheck(paymentId, ctx);
       } else {
         await thirdTwoToAirtable(
           ctx.from.id,
