@@ -474,7 +474,7 @@ async function pollAmeriaUntilFinal(ctx, paymentId) {
     }
     await wait(intervalMs);
   }
-  await ctx?.reply("Не удалось подтвердить оплату. Нажмите «Проверить оплату» под ссылкой. Если деньги списаны, не платите повторно.");
+  await ctx?.reply("Не удалось подтвердить оплату. Если деньги списаны, не платите повторно.");
 }
 
 async function generateSecondPaymentLink(buy, email, tgId, fullName, meta = {}) {
@@ -4203,11 +4203,8 @@ bot.on("callback_query:data", async (ctx) => {
 
       if (isAmeria) {
         ameriaStage = "telegram_send";
-        await ctx.reply("Для оплаты нажмите «Оплатить».", {
+        await ctx.reply(`Для оплаты перейдите по ссылке:\n\n${paymentLink}`, {
           link_preview_options: { is_disabled: true },
-          reply_markup: new InlineKeyboard()
-            .url("Оплатить", paymentLink).row()
-            .text("Проверить оплату", `ameria_check:${session.userState.checkoutId}`),
         });
         ameriaStage = "session_save";
         startAmeriaCheck(paymentId, ctx);
