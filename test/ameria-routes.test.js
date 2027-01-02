@@ -191,22 +191,18 @@ test("a failed reply keeps the same checkout ID for the next attempt", async t =
   assert.equal(bot.checks.length, 1);
 });
 
-test("Ameria sends the unchanged URL only in the payment button, disables previews and keeps the check button", async t => {
+test("Ameria sends the unchanged URL as plain text, disables previews and adds no buttons", async t => {
   const bot = app(t);
   bot.ameriaLink = "https://bank.invalid/VPOS/Payments/Pay?id=aAaAaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&lang=ru";
   Object.assign(bot.session, { studio: "calisthenics_classic", step: "awaiting_card_type" });
   await bot.click("foreign_card");
   await bot.click("curr_eur");
   await bot.click("buy_11_classic_eur");
-  assert.doesNotMatch(bot.messages.at(-1), /https?:|bank\.invalid/);
-  assert.equal(bot.options.link_preview_options.is_disabled, true);
-  assert.deepEqual(structuredClone(bot.options.reply_markup.inline_keyboard), [
-    [{ text: "Оплатить", url: bot.ameriaLink }],
-    [{ text: "Проверить оплату", callback_data: `ameria_check:${bot.orders[0].checkoutId}` }],
-  ]);
+  assert.equal(bot.messages.at(-1), `Для оплаты перейдите по ссылке:\n\n${bot.ameriaLink}`);
+  assert.deepEqual(structuredClone(bot.options), { link_preview_options: { is_disabled: true } });
 });
 
-test("after 20 minutes the original button rechecks the exact purchase without re-init or session changes", async t => {
+test("after 20 minutes no button is referenced; previously sent check buttons still recheck without re-init", async t => {
   const bot = app(t);
   bot.fastForwardPoll();
   bot.result = "pending";
@@ -214,12 +210,13 @@ test("after 20 minutes the original button rechecks the exact purchase without r
   await bot.click("foreign_card");
   await bot.click("curr_usd");
   await bot.click("buy_132_handstand_usd");
-  const button = bot.buttons[0];
-  assert.equal(button, `ameria_check:${bot.orders[0].checkoutId}`);
+  assert.equal(bot.buttons, undefined);
+  // Messages sent before this release still carry the check button.
+  const button = `ameria_check:${bot.orders[0].checkoutId}`;
   assert.ok(Buffer.byteLength(button) <= 64);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(bot.checks.length, 100);
-  assert.match(bot.messages.at(-1), /Проверить оплату/);
+  assert.equal(bot.messages.at(-1), "Не удалось подтвердить оплату. Если деньги списаны, не платите повторно.");
   bot.session.step = "other";
   bot.session.userState = { unrelated: true };
   await bot.click(button, 456);
