@@ -4201,14 +4201,18 @@ bot.on("callback_query:data", async (ctx) => {
         actionInfo?.paymentSystem === "ameria" ? { checkoutId: session.userState.checkoutId } : purchaseMeta
       );
 
-      if (isAmeria) ameriaStage = "telegram_send";
-      await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`, isAmeria ? {
-        reply_markup: new InlineKeyboard().text("Проверить оплату", `ameria_check:${session.userState.checkoutId}`),
-      } : undefined);
       if (isAmeria) {
+        ameriaStage = "telegram_send";
+        await ctx.reply("Для оплаты нажмите «Оплатить».", {
+          link_preview_options: { is_disabled: true },
+          reply_markup: new InlineKeyboard()
+            .url("Оплатить", paymentLink).row()
+            .text("Проверить оплату", `ameria_check:${session.userState.checkoutId}`),
+        });
         ameriaStage = "session_save";
         startAmeriaCheck(paymentId, ctx);
       } else {
+        await ctx.reply(`Для оплаты перейдите по ссылке: ${paymentLink}`);
         await thirdTwoToAirtable(
           ctx.from.id,
           paymentId,
