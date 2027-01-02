@@ -93,7 +93,7 @@ function app(t, useYoo = false) {
       async initAmeriaPayment(input) {
         if (state.initError) throw state.initError;
         state.orders.push(input);
-        return { paymentId: "ameria-id", paymentLink: "https://bank.invalid/pay", isAmeria: true };
+        return { paymentId: "ameria-id", paymentLink: state.ameriaLink || "https://bank.invalid/pay", isAmeria: true };
       },
       async checkVercelPayment(id) {
         state.checks.push(id);
@@ -145,7 +145,8 @@ function app(t, useYoo = false) {
     reply: async (text, options) => {
       if (state.sendError && text.startsWith("Для оплаты")) throw state.sendError;
       state.messages.push(text);
-      state.buttons = options?.reply_markup?.inline_keyboard?.flat().map(btn => btn.callback_data);
+      state.options = options;
+      state.buttons = options?.reply_markup?.inline_keyboard?.flat().map(btn => btn.callback_data).filter(Boolean);
     },
   };
   state.click = (data, id = 123) => routes["callback_query:data"]({
@@ -188,6 +189,21 @@ test("a failed reply keeps the same checkout ID for the next attempt", async t =
   assert.equal(bot.orders.length, 2);
   assert.equal(bot.orders[0].checkoutId, bot.orders[1].checkoutId);
   assert.equal(bot.checks.length, 1);
+});
+
+test("Ameria sends the unchanged URL only in the payment button, disables previews and keeps the check button", async t => {
+  const bot = app(t);
+  bot.ameriaLink = "https://bank.invalid/VPOS/Payments/Pay?id=aAaAaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&lang=ru";
+  Object.assign(bot.session, { studio: "calisthenics_classic", step: "awaiting_card_type" });
+  await bot.click("foreign_card");
+  await bot.click("curr_eur");
+  await bot.click("buy_11_classic_eur");
+  assert.doesNotMatch(bot.messages.at(-1), /https?:|bank\.invalid/);
+  assert.equal(bot.options.link_preview_options.is_disabled, true);
+  assert.deepEqual(structuredClone(bot.options.reply_markup.inline_keyboard), [
+    [{ text: "Оплатить", url: bot.ameriaLink }],
+    [{ text: "Проверить оплату", callback_data: `ameria_check:${bot.orders[0].checkoutId}` }],
+  ]);
 });
 
 test("after 20 minutes the original button rechecks the exact purchase without re-init or session changes", async t => {
